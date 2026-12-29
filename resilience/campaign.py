@@ -1,236 +1,438 @@
-"""
-SPARQ resilience campaign driver.
-
-Runs, for one architecture and one variant, a golden pass plus a sweep of
-threat conditions (weight-memory bit flips and/or rho-budget input attacks),
-and writes the six vulnerability components plus the modelled cost per
-condition to CSV.
-
-Run from the architecture's own directory:
-  cd LeNet-Clean
-  PYTHONPATH=. ../venv/Scripts/python.exe ../resilience/campaign.py \
-      --arch lenet --variant qdsnn --n 512 --trials 3
-"""
 import argparse
+import hashlib
+import importlib
+import json
 import os
 import sys
+import time
+import zlib
 
 import numpy as np
-import pandas as pd
+import snntorch as snn
 import torch
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from fault_inject import (inject_int8, inject_fp32, inject_int8_simulated,   # noqa: E402
-                          snapshot_int8, restore_int8,
-                          snapshot_fp32, restore_fp32)
-from registry import load, prepare_input                                     # noqa: E402
-from cost import (SpikeCounter, load_topology, derive_topology,              # noqa: E402
-                  run_cost, exposure)
-from metrics import components, aggregate, W_FAULT, W_ATTACK                 # noqa: E402
-from attack import worst_of_k                                                # noqa: E402
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path[:0] = [HERE, ROOT]
+
+from attack import worst_of_k
+from fault_inject import (
+    inject_fp32,
+    inject_int8,
+    inject_int8_simulated,
+    quantize_weights_inplace,
+    restore_fp32,
+    restore_int8,
+    snapshot_fp32,
+    snapshot_int8,
+)
+from protocol import splits
+from registry import entry_for, load
+from replay import route
+
+NEVER = 2.0
+ENC_SEED = 12345
+DATASET = {"mlp": "mnist", "lenet": "mnist", "alexnet": "cifar10"}
+BER_GRID = {"mlp": "mlp8_mnist", "lenet": "lenet5_mnist", "alexnet": "alexnet_cifar10"}
+FINAL_LAYER = {"mlp": "fc8", "lenet": "fc3", "alexnet": "fc3"}
+FAULT_MODEL = {
+    "fp32": (snapshot_fp32, inject_fp32, restore_fp32),
+    "int8": (snapshot_int8, inject_int8, restore_int8),
+    "int8_simulated": (snapshot_fp32, inject_int8_simulated, restore_fp32),
+}
 
 
-# --------------------------------------------------------------------------
+def stable_seed(*parts):
+    return zlib.crc32("|".join(str(p) for p in parts).encode()) & 0x7FFFFFFF
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def read_json(path):
+    with open(path) as f:
+        return json.load(f)
+
+
+def write_json(path, content):
+    with open(path + ".tmp", "w") as f:
+        json.dump(content, f, indent=1)
+    os.replace(path + ".tmp", path)
+
+
 def encode(spec, images, T):
-    """Poisson-encode ONCE and reuse for every condition.
-
-    The encoder is stochastic and its run-to-run noise is the same order as the
-    effects being measured, so freezing one spike train removes it as a
-    confounder entirely rather than merely seeding around it.
-    """
     if not spec.is_spiking:
-        return images, 0.0
-    if spec.arch == "mlp":
-        train = spec.model._encode_poisson(images.view(images.size(0), -1), T)
-    elif spec.arch == "alexnet":
-        from models.quantized_snn_alexnet import encode_poisson
-        train = encode_poisson(images, T)
-    else:
-        from models.quantized_snn_lenet import encode_poisson
-        train = encode_poisson(images, T)
-    return train, float((train > 0).sum().item())
+        return images
+    encoder = importlib.import_module(f"models.quantized_snn_{spec.arch}")
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(ENC_SEED)
+        return encoder.encode_poisson(images.cpu(), T)
+
+
+class Probe:
+    def __init__(self, model, arch, dynamic):
+        self.lifs = [m for m in model.modules() if isinstance(m, snn.Leaky)]
+        self.heads = [model.exit1, model.exit2, getattr(model, FINAL_LAYER[arch])] if dynamic else []
+
+    def __enter__(self):
+        self.order = []
+        self.spikes = [[] for _ in self.lifs]
+        self.head_out = [[] for _ in self.heads]
+        self.hooks = [m.register_forward_hook(self._spike_hook(i)) for i, m in enumerate(self.lifs)]
+        self.hooks += [m.register_forward_hook(self._head_hook(i)) for i, m in enumerate(self.heads)]
+        return self
+
+    def __exit__(self, *exc):
+        for h in self.hooks:
+            h.remove()
+
+    def _spike_hook(self, i):
+        def hook(module, inputs, out):
+            s = out[0] if isinstance(out, tuple) else out
+            if not self.spikes[i]:
+                self.order.append(i)
+            self.spikes[i].append((s > 0).flatten(1).sum(1).to(torch.int32).cpu())
+
+        return hook
+
+    def _head_hook(self, i):
+        def hook(module, inputs, out):
+            o = out.dequantize() if out.is_quantized else out
+            self.head_out[i].append(o.detach().float().cpu())
+
+        return hook
+
+
+def tick_stats(logits, decay, temperature):
+    acc = None
+    preds, p1s, p2s = [], [], []
+    for z in logits:
+        acc = z.clone() if acc is None else acc * decay + z
+        top = torch.softmax(acc / temperature, dim=1).topk(2, dim=1)
+        preds.append(top.indices[:, 0])
+        p1s.append(top.values[:, 0])
+        p2s.append(top.values[:, 1])
+    return torch.stack(preds).to(torch.int16), torch.stack(p1s), torch.stack(p2s), acc
+
+
+def merge_batches(chunks, labels):
+    def tick_major(key):
+        return key in ("spikes", "in_spikes") or key.endswith(("_pred", "_p1", "_p2"))
+
+    out = {k: torch.cat([c[k] for c in chunks], dim=-1 if tick_major(k) else 0) for k in chunks[0]}
+    p = torch.softmax(out.pop("final_logits"), dim=1)
+    top = p.topk(2, dim=1)
+    out["f_pred"] = top.indices[:, 0].to(torch.int16)
+    out["f_p1"], out["f_p2"] = top.values[:, 0], top.values[:, 1]
+    out["f_ptrue"] = p[torch.arange(labels.numel()), labels]
+    return {k: v.numpy() for k, v in out.items()}
 
 
 @torch.no_grad()
-def forward(spec, model_input):
-    """Unified inference. Returns (probs, exit_pts|None, exit_ts|None, lif_spikes)."""
-    m = spec.model
-    with SpikeCounter(m) as sc:
+def recorded_forward(spec, inputs, labels, device, batch_size):
+    model = spec.model
+    chunks = []
+    for s in range(0, labels.numel(), batch_size):
+        y = labels[s : s + batch_size]
+        x = (inputs[:, s : s + batch_size] if spec.is_spiking else inputs[s : s + batch_size]).to(device)
+        rec = {}
+        with Probe(model, spec.arch, spec.is_dynamic) as probe:
+            out = model(x)
+        if not spec.is_dynamic:
+            rec["final_logits"] = (out.sum(dim=0) if spec.is_spiking else out).float().cpu()
+        if spec.is_spiking:
+            if any(len(ticks) != x.shape[0] for ticks in probe.spikes):
+                raise RuntimeError("a spiking layer did not run at every tick")
+            rec["spikes"] = torch.stack([torch.stack(probe.spikes[i]) for i in probe.order], 1)
+            rec["in_spikes"] = (x > 0).flatten(2).sum(2).to(torch.int32).cpu()
         if spec.is_dynamic:
-            exit_outputs, final_output, exit_pts = m(model_input)
-            logits = final_output.clone()
-            for i, out in enumerate(exit_outputs):
-                sel = (exit_pts == (i + 1))
-                if sel.any():
-                    logits[sel] = out[sel]
-            exit_ts = m.last_exit_timesteps.clone()
-        elif spec.is_spiking:
-            logits = m(model_input).sum(dim=0)
-            exit_pts = exit_ts = None
-        else:
-            logits = m(model_input)
-            exit_pts = exit_ts = None
-    return torch.softmax(logits, dim=1), exit_pts, exit_ts, list(sc.counts)
+            temperatures = [float(model.temperature1), float(model.temperature2), 1.0]
+            for e, (logits, temp) in enumerate(zip(probe.head_out, temperatures), 1):
+                pred, p1, p2, acc = tick_stats(logits, float(model.accum_decay), temp)
+                if e == 3:
+                    rec["final_logits"] = acc
+                    continue
+                rec[f"e{e}_pred"], rec[f"e{e}_p1"], rec[f"e{e}_p2"] = pred, p1, p2
+                rec[f"e{e}_ptrue"] = torch.softmax(acc / temp, 1)[torch.arange(len(y)), y]
+        chunks.append(rec)
+    return merge_batches(chunks, labels)
 
 
-def observe(spec, topo, model_input, labels, input_spikes, T):
-    """One condition -> everything the metric needs."""
-    probs, exit_pts, exit_ts, lif = forward(spec, model_input)
-    n = labels.size(0)
-    if spec.is_spiking:
-        c = run_cost(topo, input_spikes, lif, n, exit_pts, exit_ts, T)
+def load_subset(arch, per_class, split="test"):
+    from data_loader import get_data_loaders
+
+    dataset, exclude, seed = DATASET[arch], [], 0
+    _, loader, test_loader = get_data_loaders(augment=False)
+    if split == "val" and arch != "alexnet":
+        name = f"{dataset}_val_res{per_class}pc_seed0"
+        order = "validation_loader order (MNIST train, seed-42 permutation, first 10%)"
     else:
-        # A static network's cost is input-independent, so its inflation terms
-        # are structurally zero. Fixed placeholders keep the ratio at exactly 1.
-        c = dict(acs_per_sample=0.0, t_run=1.0, n_neurons_live=0.0,
-                 energy_j=1.0, latency_s=1.0, power_w=float("nan"))
-    return dict(pred=probs.argmax(1).numpy(), probs=probs.numpy(),
-                label=labels.numpy(),
-                exit=(exit_pts.numpy() if exit_pts is not None else None),
-                exit_ts=(exit_ts.numpy() if exit_ts is not None else None),
-                **c)
+        loader = test_loader
+        name, order = f"{dataset}_test_res{per_class}pc_seed0", "test_loader order"
+        if split == "val":
+            test_name = f"{dataset}_test_res100pc_seed0"
+            exclude, seed = splits.load_subset(test_name)[0], 1
+            name = f"{dataset}_heldout{per_class}pc_disjoint_from_res100pc_seed1"
+            order += f"; disjoint from {test_name}"
+    xs, ys = zip(*loader)
+    images, labels = torch.cat(xs), torch.cat(ys)
+    if not splits.exists(name):
+        pool = np.setdiff1d(np.arange(len(labels)), exclude)
+        picked = pool[splits.stratified_pick(labels.numpy()[pool], per_class, seed)]
+        meta = dict(dataset=dataset, indexes=order, per_class=per_class, n_test=len(labels))
+        splits.save_subset(name, picked, meta)
+    indices, digest, _ = splits.load_subset(name)
+    indices = torch.as_tensor(indices)
+    return images[indices], labels[indices], name, digest
 
 
-# --------------------------------------------------------------------------
-def main():
+class ConditionCache:
+    def __init__(self, folder, signature):
+        self.folder = folder
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, "_signature.json")
+        if not os.path.exists(path):
+            write_json(path, signature)
+        elif read_json(path) != json.loads(json.dumps(signature)):
+            raise SystemExit(f"{folder} holds conditions from a run with different settings")
+
+    def get(self, name):
+        path = os.path.join(self.folder, name)
+        if not (os.path.exists(path + ".npz") and os.path.exists(path + ".json")):
+            return None
+        with np.load(path + ".npz") as z:
+            return {k: z[k] for k in z.files}, read_json(path + ".json")
+
+    def put(self, name, rec, info):
+        path = os.path.join(self.folder, name)
+        np.savez(path + ".tmp.npz", **rec)
+        os.replace(path + ".tmp.npz", path + ".npz")
+        write_json(path + ".json", info)
+
+
+def routed_logits(exits, final, taken):
+    logits = final.clone()
+    for k, out in enumerate(exits, 1):
+        selected = (taken == k).to(logits.device)
+        logits[selected] = out[selected]
+    return logits
+
+
+@torch.no_grad()
+def routing_agreement(spec, spikes, clean, thresholds, device, batch_size):
+    online = dict(exit=[], tick=[], pred=[])
+    for s in range(0, spikes.shape[1], batch_size):
+        exits, final, taken = spec.model(spikes[:, s : s + batch_size].to(device))
+        online["exit"].append(taken.cpu())
+        online["tick"].append(spec.model.last_exit_timesteps.cpu())
+        online["pred"].append(routed_logits(exits, final, taken).argmax(1).cpu())
+    replayed = route(clean, thresholds)
+    return {k: float((replayed[k] == torch.cat(v).numpy()).mean()) for k, v in online.items()}
+
+
+def parse_args():
     ap = argparse.ArgumentParser()
     ap.add_argument("--arch", required=True, choices=["mlp", "lenet", "alexnet"])
-    ap.add_argument("--variant", required=True, choices=["ann", "qsnn", "qdsnn"])
-    ap.add_argument("--T", type=int, default=None)
-    ap.add_argument("--n", type=int, default=512)
-    ap.add_argument("--trials", type=int, default=3)
-    ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--thresholds", type=float, nargs=2, default=None)
-    ap.add_argument("--ber", type=float, nargs="*", default=None)
-    ap.add_argument("--rho", type=float, nargs="*", default=None)
-    ap.add_argument("--attack-k", type=int, default=8)
-    ap.add_argument("--out", default=None)
+    ap.add_argument("--variant", required=True, choices=["ann", "ann_int8", "qsnn", "qdsnn"])
+    ap.add_argument("--seed", type=int, default=0, help="training seed of the checkpoint")
+    ap.add_argument(
+        "--split", choices=["test", "val"], default="test", help="val: held-out images for policy selection"
+    )
+    ap.add_argument("--per-class", type=int, default=100)
+    ap.add_argument("--realisations", type=int, default=10, help="fault realisations per bit error rate")
+    ap.add_argument("--attack-seeds", type=int, default=5)
+    ap.add_argument("--attack-k", type=int, default=8, help="random masks per attack, each with two polarities")
+    ap.add_argument("--parts", nargs="*", choices=["clean", "faults", "misclass", "cost", "premature"])
+    ap.add_argument("--bers", type=float, nargs="*", help="bit error rates outside the default grid (needs --tag)")
+    ap.add_argument("--tag", help="suffix of the cache name")
+    ap.add_argument("--bs", type=int, default=250)
+    ap.add_argument("--threads", type=int)
+    ap.add_argument("--out-dir", default=os.path.join(HERE, "cache"))
+    ap.add_argument("--smoke", action="store_true", help="40 images and one repetition")
+    ap.add_argument("--force", action="store_true", help="recompute an existing cache")
     args = ap.parse_args()
+    if args.bers is not None and not args.tag:
+        ap.error("--bers needs --tag")
+    args.out_dir = os.path.abspath(args.out_dir)
+    return args
 
-    torch.manual_seed(args.seed)
-    np.random.seed(args.seed)
 
-    spec = load(args.arch, args.variant, T=args.T)
-    if args.thresholds and spec.is_dynamic:
-        spec.model.prepare_for_inference(confidence_thresholds=list(args.thresholds))
-        spec.thresholds = list(spec.model.confidence_thresholds)
-    T = spec.T or 1
-    print(f"[campaign] {spec}  thresholds={spec.thresholds}")
+def cache_name(args):
+    parts = [args.arch, args.variant]
+    if args.seed:
+        parts.append(f"seed{args.seed}")
+    if args.split == "val":
+        parts.append("val")
+    if args.tag:
+        parts.append(args.tag)
+    if args.smoke:
+        parts.append("smoke")
+    return "_".join(parts) + ("__" + "-".join(args.parts) if args.parts else "")
 
-    from config import config
-    from data_loader import get_data_loaders
-    # The three modules' loaders disagree on both signature and arity:
-    # MLP/LeNet take batch_size and return (train, test); AlexNet takes none and
-    # returns (train, val, test, dataset). Select the test loader by position.
-    try:
-        loaders = get_data_loaders(batch_size=config["batch_size"], augment=False)
-    except TypeError:
-        loaders = get_data_loaders(augment=False)
-    test_loader = loaders[2] if len(loaders) >= 4 else loaders[1]
-    xs, ys, got = [], [], 0
-    for x, y in test_loader:
-        xs.append(x); ys.append(y); got += y.size(0)
-        if got >= args.n:
-            break
-    images = prepare_input(spec, torch.cat(xs)[: args.n])
-    labels = torch.cat(ys)[: args.n]
 
-    # BER defaults track the bit budget: the MLP holds 524x more bits than LeNet
-    # and absorbs proportionally more upsets before it degrades.
-    ber_grid = args.ber if args.ber is not None else (
-        [1e-4, 3e-4, 1e-3, 3e-3, 1e-2] if spec.n_bits < 1e7
-        else [1e-3, 3e-3, 1e-2, 3e-2, 6e-2])
-    rho_grid = args.rho if args.rho is not None else [0.005, 0.01, 0.02, 0.05]
+def main():
+    args = parse_args()
+    start = time.time()
+    if args.threads:
+        torch.set_num_threads(args.threads)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
 
-    # Topology: use the Loihi export where one exists, otherwise profile the model.
-    topo = load_topology(args.arch, args.variant if spec.is_spiking else "qdsnn")
-    if topo is None:
-        from registry import CATALOG
-        exit_after = (CATALOG[args.arch][args.variant].get("exit_after")
-                      or getattr(spec.model, "exit_after", None))
-        topo = derive_topology(spec.model, images[:1], exit_after,
-                               T=(T if spec.is_spiking else 1))
-        print(f"[campaign] topology derived from the model: {topo.n_layers} layers, "
-              f"{topo.n_neurons:,} spiking neurons")
+    base = "ann" if args.variant == "ann_int8" else args.variant
+    spec = load(args.arch, base, seed=args.seed)
+    if args.variant == "ann_int8":
+        quantize_weights_inplace(spec.model)
+        spec.weights = "int8_simulated"
+    use_gpu = torch.cuda.is_available() and spec.weights != "int8"
+    device = torch.device("cuda" if use_gpu else "cpu")
+    spec.model.to(device).eval()
+    deployed, T = spec.thresholds, spec.T or 1
 
-    spike_train, in_spk = encode(spec, images, T)
-    golden = observe(spec, topo, spike_train, labels, in_spk, T)
-    g_acc = 100.0 * float((golden["pred"] == labels.numpy()).mean())
-    X, phi_frac = exposure(topo, golden["exit"], spec.n_params,
-                           8 if spec.is_int8 else 32)
-    print(f"[golden] acc {g_acc:.2f}%  energy {golden['energy_j']:.3e} J  "
-          f"t_run {golden['t_run']:.2f}  exposure {X:,.0f} bits (phi={phi_frac:.3f})")
+    grids = read_json(os.path.join(ROOT, "protocol", "grids.json"))
+    ber_grid = args.bers if args.bers is not None else grids["ber"][BER_GRID[args.arch]]
+    rho_grid = grids["rho"]
+    n_faults, n_attacks = args.realisations, args.attack_seeds
+    images, labels, subset_name, subset_hash = load_subset(args.arch, args.per_class, args.split)
+    if args.smoke:
+        images, labels, n_faults, n_attacks = images[:40], labels[:40], 1, 1
+        ber_grid, rho_grid = ber_grid[-1:], rho_grid[-1:]
+    print(f"{spec} variant={args.variant} device={device} N={labels.numel()} subset={subset_name}", flush=True)
 
-    # Three fault paths: converted-INT8 modules, FP32 weights, and models that
-    # deploy as INT8 but still hold FP32 tensors (AlexNet's fake-quant pair).
-    if getattr(spec, "sim_int8", False):
-        snap, inject, restore = (snapshot_fp32(spec.model),
-                                 inject_int8_simulated, restore_fp32)
-    elif spec.is_int8:
-        snap, inject, restore = snapshot_int8(spec.model), inject_int8, restore_int8
-    else:
-        snap, inject, restore = snapshot_fp32(spec.model), inject_fp32, restore_fp32
+    def run(x):
+        return recorded_forward(spec, encode(spec, x, T), labels, device, args.bs)
 
-    rows = [dict(arch=args.arch, variant=args.variant, thresholds=str(spec.thresholds),
-                 T=T, threat="clean", intensity=0.0, flips=0.0, acc=g_acc,
-                 D_A=0.0, D_M=0.0, I_E=0.0, I_L=0.0, U=0.0, H=0.0, score=0.0,
-                 energy_j=golden["energy_j"], t_run=golden["t_run"],
-                 acs=golden["acs_per_sample"], neurons=golden["n_neurons_live"],
-                 exposure_bits=X, phi=phi_frac, n=args.n)]
+    def wanted(part):
+        return args.parts is None or part in args.parts
 
-    def record(threat, lam, obs_list, flips=np.nan):
-        comps = [components(golden, o) for o in obs_list]
-        agg = {k: float(np.nanmean([c[k] for c in comps])) for k in
-               ("D_A", "D_M", "I_E", "I_L", "U", "H")}
-        acc = float(np.mean([100.0 * (o["pred"] == labels.numpy()).mean() for o in obs_list]))
-        w = W_FAULT if threat == "fault" else W_ATTACK
-        rows.append(dict(arch=args.arch, variant=args.variant,
-                         thresholds=str(spec.thresholds), T=T,
-                         threat=threat, intensity=lam, flips=flips, acc=acc,
-                         **agg, score=aggregate(agg, w),
-                         energy_j=float(np.mean([o["energy_j"] for o in obs_list])),
-                         t_run=float(np.mean([o["t_run"] for o in obs_list])),
-                         # Raw op counts are recorded so energy can be re-priced
-                         # under a different constant set without re-running the
-                         # campaign (see sensitivity.py).
-                         acs=float(np.mean([o["acs_per_sample"] for o in obs_list])),
-                         neurons=float(np.mean([o["n_neurons_live"] for o in obs_list])),
-                         exposure_bits=X, phi=phi_frac, n=args.n))
-        print(f"  {threat:6s} {lam:<8.0e} acc {acc:6.2f}  D_A {agg['D_A']:6.2f}  "
-              f"D_M {agg['D_M']:6.2f}  I_E {agg['I_E']:5.2f}  I_L {agg['I_L']:5.2f}  "
-              f"U {agg['U']:5.2f}  H {agg['H']:5.2f}  -> {rows[-1]['score']:6.2f}")
+    stem = cache_name(args)
+    final = os.path.join(args.out_dir, stem)
+    ckpt = entry_for(args.arch, base, args.seed)["ckpt"]
+    settings = dict(
+        checkpoint_sha256=sha256_file(ckpt),
+        subset_hash=subset_hash,
+        realisations=n_faults,
+        attack_seeds=n_attacks,
+        attack_k=args.attack_k,
+        parts=args.parts,
+    )
+    if os.path.exists(final + ".json") and os.path.exists(final + ".npz") and not args.force:
+        previous = read_json(final + ".json")
+        if any(previous.get(k) != v for k, v in settings.items()):
+            raise SystemExit(f"{final}.json was made with different settings; move it away or pass --force")
+        print(f"{stem} is already complete")
+        return
+    signature = dict(
+        settings,
+        arch=args.arch,
+        variant=args.variant,
+        subset=subset_name,
+        smoke=args.smoke,
+        T=T,
+        ber_grid=ber_grid,
+        rho_grid=rho_grid,
+    )
+    cache = ConditionCache(os.path.join(args.out_dir, "partial", stem), signature)
+    store, conditions = {}, []
 
-    # ---- reliability: weight-memory bit flips ----
-    print("\n[fault] weight-memory bit flips (per-bit BER)")
-    for ber in ber_grid:
-        obs, nfl = [], []
-        for t in range(args.trials):
-            rng = np.random.default_rng(args.seed + 1000 * t + int(ber * 1e9))
-            nfl.append(inject(spec.model, ber, rng, snap))
-            obs.append(observe(spec, topo, spike_train, labels, in_spk, T))
-            restore(snap)
-        record("fault", ber, obs, float(np.mean(nfl)))
+    def record(name, compute, **info):
+        cached = cache.get(name)
+        if cached is None:
+            rec, extra = compute()
+            info.update(extra)
+            cache.put(name, rec, info)
+        else:
+            rec, info = cached
+        store.update({f"{name}__{k}": v for k, v in rec.items()})
+        conditions.append(dict(cond=name, **info))
+        accuracy = "" if spec.is_dynamic else f" acc {100 * (rec['f_pred'] == labels.numpy()).mean():.2f}"
+        print(f"  {name}{accuracy}{' (resumed)' if cached else ''}", flush=True)
 
-    # ---- security: rho-budget input attack ----
-    print("\n[attack] rho-budget worst-of-k input perturbation")
+    if spec.is_dynamic:
+        spec.model.prepare_for_inference(confidence_thresholds=[NEVER, NEVER])
+    clean = run(images)
+    previous = cache.get("clean")
+    if previous is not None:
+        predictions = ("f_pred", "e1_pred", "e2_pred") if spec.is_dynamic else ("f_pred",)
+        same = all(np.array_equal(previous[0][k], clean[k]) for k in predictions)
+        if not (same and np.allclose(previous[0]["f_p1"], clean["f_p1"], atol=1e-6)):
+            raise SystemExit(f"the clean run differs from the one stored in {cache.folder}")
+    record("clean", lambda: (clean, {}))
 
-    def evaluate(imgs):
-        tr, _ = encode(spec, imgs, T)
-        return forward(spec, tr)[0]
+    agreement = None
+    if spec.is_dynamic:
+        spec.model.prepare_for_inference(confidence_thresholds=deployed)
+        agreement = routing_agreement(spec, encode(spec, images, T), clean, deployed, device, args.bs)
+        if min(agreement.values()) < 0.999:
+            raise SystemExit(f"offline replay does not reproduce online routing: {agreement}")
+        spec.model.prepare_for_inference(confidence_thresholds=[NEVER, NEVER])
 
-    for rho in rho_grid:
-        obs = []
-        for t in range(args.trials):
-            rng = np.random.default_rng(args.seed + 7000 * t + int(rho * 1e6))
-            adv = worst_of_k(images, labels, rho, evaluate, rng, k=args.attack_k)
-            tr, spk = encode(spec, adv, T)
-            obs.append(observe(spec, topo, tr, labels, spk, T))
-        record("attack", rho, obs)
+    stream = "" if args.split == "test" else "val-"
+    take_snapshot, inject, restore = FAULT_MODEL[spec.weights]
+    snapshot = take_snapshot(spec.model)
+    for ber in ber_grid if wanted("faults") else []:
+        for r in range(n_faults):
+            seed = stable_seed(stream + "fault", args.arch, args.variant, ber, r)
 
-    out = args.out or f"../resilience/results/{args.arch}_{args.variant}.csv"
-    os.makedirs(os.path.dirname(out), exist_ok=True)
-    pd.DataFrame(rows).to_csv(out, index=False)
-    print(f"\nSaved {len(rows)} rows -> {out}")
+            def faulty(ber=ber, seed=seed):
+                flips = inject(spec.model, ber, np.random.default_rng(seed), snapshot)
+                try:
+                    return run(images), dict(flips=int(flips))
+                finally:
+                    restore(snapshot)
+
+            record(f"fault_{ber:.0e}_r{r}", faulty, threat="fault", ber=ber, rep=r, seed=seed)
+
+    objectives = ["misclass", "cost", "premature"] if spec.is_dynamic else ["misclass", "cost"]
+    objectives = [o for o in (objectives if spec.is_spiking else ["misclass"]) if wanted(o)]
+    for objective in objectives:
+        for rho in rho_grid:
+            for s in range(n_attacks):
+                seed = stable_seed(stream + "attack", objective, args.arch, args.variant, rho, s)
+
+                def attacked(objective=objective, rho=rho, seed=seed):
+                    rng = np.random.default_rng(seed)
+                    adversarial = worst_of_k(images, labels, rho, rng, args.attack_k, run, objective, spec.is_dynamic)
+                    return run(adversarial), {}
+
+                record(
+                    f"attack_{objective}_{rho:g}_s{s}",
+                    attacked,
+                    threat="attack",
+                    objective=objective,
+                    rho=rho,
+                    rep=s,
+                    seed=seed,
+                    queries=2 * args.attack_k + 1,
+                )
+
+    np.savez_compressed(final + ".tmp.npz", labels=labels.numpy(), **store)
+    os.replace(final + ".tmp.npz", final + ".npz")
+    meta = dict(
+        signature,
+        train_seed=args.seed,
+        n=int(labels.numel()),
+        is_spiking=spec.is_spiking,
+        is_dynamic=spec.is_dynamic,
+        deployed_thresholds=deployed,
+        replay_check=agreement,
+        n_params=spec.n_params,
+        n_bits=spec.n_bits,
+        checkpoint=ckpt,
+        objectives=objectives,
+        enc_seed=ENC_SEED,
+        accum_decay=float(spec.model.accum_decay) if spec.is_dynamic else None,
+        device=str(device),
+        torch=torch.__version__,
+        seconds=round(time.time() - start, 1),
+        conditions=conditions,
+    )
+    write_json(final + ".json", meta)
+    print(f"saved {final}.npz ({len(conditions)} conditions, {meta['seconds']} s)")
 
 
 if __name__ == "__main__":

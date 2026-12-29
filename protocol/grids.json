@@ -1,0 +1,9 @@
+{
+  "rho": [0.005, 0.01, 0.02, 0.05],
+  "ber": {
+    "mlp8_mnist": [1e-3, 3e-3, 1e-2, 3e-2],
+    "lenet5_mnist": [1e-4, 3e-4, 1e-3, 3e-3],
+    "mobilenetv1_mnist": [1e-4, 3e-4, 1e-3, 3e-3],
+    "alexnet_cifar10": [1e-6, 1e-5, 1e-4, 1e-3]
+  }
+}
