@@ -74,6 +74,8 @@ def main():
     ap.add_argument("--bs", type=int, default=128)
     args = ap.parse_args()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
     checkpoint = C.snn_checkpoint(args.seed)
     model, neurons = load_network(checkpoint, "qcfs")
     confidence, pred, labels = record_exits(model.to(device), neurons, args.T, device)

@@ -33,6 +33,8 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
     model, neurons = load_network(C.snn_checkpoint(args.seed), "qcfs")
     accuracy = spiking_accuracy(model.to(device), neurons, D.MNIST(), args.split, args.T, device)
     print(f"INT8 spiking MobileNetV1, seed {args.seed}, {args.split} split: accuracy per timestep")
