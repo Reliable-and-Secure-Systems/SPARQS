@@ -1,79 +1,54 @@
-"""
-Security threat: shared rho-budget input perturbation.
-
-Budget definition (comparable across all three variants)
---------------------------------------------------------
-`rho` is the fraction of INPUT PIXELS the attacker controls, driven to maximum
-magnitude:
-
-  * static ANN : the selected pixel is driven to its range extreme.
-  * spiking    : controlling a pixel means controlling its SPIKE TRAIN across
-                 all T ticks (all-on or all-off).
-
-A pixel's rate code over T ticks IS the spiking network's representation of that
-pixel, so `rho` means the same thing for every variant and the SNN does not get
-T x more perturbation power for free. This keeps the static ANN inside the joint
-metric, which would otherwise be undefined for it.
-
-Why gradient-free
------------------
-The converted INT8 modules (`torch.ao.nn.quantized.*`) implement no backward
-pass, so a white-box gradient attack cannot be run against the deployed model.
-We therefore use a black-box WORST-OF-K attack: draw k candidate pixel masks,
-keep the one that most reduces the true-class probability. This is a genuine
-adversary (it optimises against the model) and is budget-comparable, but it is
-weaker than a white-box attack -- reported ASR should be read as a LOWER BOUND
-on what a gradient adversary would achieve.
-"""
 import numpy as np
 import torch
 
 
-def _pixel_mask(shape_hw, rho, rng, device):
-    """Boolean mask selecting a rho-fraction of pixel positions, per sample."""
-    b, n = shape_hw
-    k = int(round(rho * n))
-    mask = torch.zeros(b, n, dtype=torch.bool, device=device)
+def pixel_mask(n_images, n_pixels, rho, rng, device):
+    mask = torch.zeros(n_images, n_pixels, dtype=torch.bool, device=device)
+    k = int(round(rho * n_pixels))
     if k <= 0:
         return mask
-    for i in range(b):
-        idx = rng.choice(n, size=min(k, n), replace=False)
-        mask[i, torch.as_tensor(np.asarray(idx), device=device)] = True
+    for i in range(n_images):
+        idx = rng.choice(n_pixels, size=min(k, n_pixels), replace=False)
+        mask[i, torch.as_tensor(idx, device=device)] = True
     return mask
 
 
 def apply_pixel_attack(images, mask, polarity):
-    """Drive the masked pixels to a range extreme.
-
-    Inputs are min-max normalised downstream, so the extremes of the incoming
-    tensor are the strongest single-pixel perturbations available.
-    """
     flat = images.reshape(images.size(0), -1).clone()
-    lo, hi = float(flat.min()), float(flat.max())
-    flat[mask] = hi if polarity > 0 else lo
+    low, high = float(flat.min()), float(flat.max())
+    flat[mask] = high if polarity > 0 else low
     return flat.reshape(images.shape)
 
 
-def worst_of_k(images, labels, rho, evaluate, rng, k=8):
-    """Black-box rho-budget attack.
+def attack_score(objective, rec, labels, dynamic):
+    if objective == "misclass":
+        score = rec["f_ptrue"].astype(np.float64)
+        if dynamic:
+            score = np.mean([score, rec["e1_ptrue"], rec["e2_ptrue"]], axis=0)
+        return score
+    if objective == "cost":
+        if dynamic:
+            return np.maximum(rec["e1_p1"].max(0), rec["e2_p1"].max(0)).astype(np.float64)
+        return -rec["spikes"].sum(axis=(0, 1)).astype(np.float64)
+    if objective == "premature":
+        wrong = [
+            np.where(rec[f"e{e}_pred"] == labels[None, :], rec[f"e{e}_p2"], rec[f"e{e}_p1"]).max(0) for e in (1, 2)
+        ]
+        return -np.maximum(wrong[0], wrong[1]).astype(np.float64)
+    raise ValueError(f"unknown objective: {objective}")
 
-    `evaluate(imgs) -> probs [N,C]` is any callable running the model under test.
-    For each candidate mask/polarity the true-class probability is measured, and
-    the per-sample worst candidate is kept. Selection is PER SAMPLE, so the
-    returned batch is the strongest combination found within the budget.
-    """
-    b = images.size(0)
-    n = int(np.prod(images.shape[1:]))
+
+def worst_of_k(images, labels, rho, rng, k, run, objective, dynamic):
+    labels = labels.numpy()
+    n_images, n_pixels = images.size(0), int(np.prod(images.shape[1:]))
     best = images.clone()
-    best_p = evaluate(images)[torch.arange(b), labels].clone()
-
+    best_score = attack_score(objective, run(images), labels, dynamic)
     for _ in range(k):
         for polarity in (+1, -1):
-            mask = _pixel_mask((b, n), rho, rng, images.device)
-            cand = apply_pixel_attack(images, mask, polarity)
-            p = evaluate(cand)[torch.arange(b), labels]
-            better = p < best_p
-            if better.any():
-                best[better] = cand[better]
-                best_p[better] = p[better]
+            mask = pixel_mask(n_images, n_pixels, rho, rng, images.device)
+            candidate = apply_pixel_attack(images, mask, polarity)
+            score = attack_score(objective, run(candidate), labels, dynamic)
+            better = torch.as_tensor(score < best_score)
+            best[better] = candidate[better]
+            best_score = np.where(better.numpy(), score, best_score)
     return best
